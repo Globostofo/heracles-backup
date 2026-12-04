@@ -7,6 +7,9 @@ A backup machine pulls the host's data and secrets over SSH and stores them in a
 ```console
 $ ./heracles-backup run
 ==> connecting to heracles
+==> discovering what to back up
+==> excluded volume: app_redis (EXCLUDE_VOLUMES '*_redis')
+==> skipped volume: auth_db (postgres data of heracles-auth-postgresql-1, dumped instead)
 ==> postgres: heracles-auth-postgresql-1
 ==> volume: app_data
 ==> path: /etc/openvpn/server
@@ -36,7 +39,7 @@ flowchart LR
     cli -- "SSH, one stream per item" --> remote
 ```
 
-Each item is one SSH command whose standard output is a SQL dump or a tar archive. The backup machine stages them in RAM, saves them as one restic snapshot, forgets old snapshots and checks the repository.
+A first SSH command lists what to back up (see [Discovery](#discovery)). Then each item is one SSH command whose standard output is a SQL dump or a tar archive. The backup machine stages them in RAM, saves them as one restic snapshot, forgets old snapshots and checks the repository.
 
 ## Design notes
 
@@ -44,6 +47,7 @@ Each item is one SSH command whose standard output is a SQL dump or a tar archiv
 - **Nothing installed on the host, nothing written to its disk.** `remote.sh` is sent over SSH on every run, so it is always in sync with this repository. Outputs are streamed, which matters on a host that runs on an SD card.
 - **No sudo.** The SSH user only needs to be in the `docker` group. Root-owned files are read by a throwaway container that mounts them read-only. Membership in the `docker` group already gives root-level access, so this grants nothing new.
 - **Databases are dumped, not copied.** Copying the files of a running Postgres can give a corrupt backup, so each database is exported with `pg_dump`. Containers holding SQLite databases are paused for the few seconds their files are archived.
+- **Nothing to list by hand.** Databases, volumes and deployments are found on the host at each run, so a service added later is backed up without changing the configuration. The configuration lists only what to leave out.
 - **Only what git cannot give back.** In each deployed repository, the files git does not track (untracked and ignored) are saved. That covers `.env` files, overrides, keys and data directories, and a service added later is covered without changing the tool. A directory that is not a git repository is saved whole. Build outputs can be excluded.
 - **Secrets never touch a disk unencrypted.** Dumps are staged in `$XDG_RUNTIME_DIR` (RAM) and removed on exit, failure included. restic encrypts on the client side.
 - **A failed run saves nothing.** Every item is fetched before restic runs. A missing volume or path is reported instead of being silently created by `docker run -v`.
@@ -73,16 +77,36 @@ $EDITOR backup.conf                  # host, repository, what to back up
 | `SSH_HOST` | SSH destination of the host (`user@address` or an alias from `~/.ssh/config`) |
 | `SOURCE_NAME` | Host name recorded in the snapshots (default: `SSH_HOST`) |
 | `RESTIC_REPOSITORY`, `RESTIC_PASSWORD_FILE` | restic repository and its password file |
-| `POSTGRES` | Containers running the official postgres image, dumped with `pg_dump` |
-| `VOLUMES` | Named volumes, archived whole |
+| `EXCLUDE_POSTGRES` | Glob patterns of postgres containers not to dump |
+| `EXCLUDE_VOLUMES` | Glob patterns of named volumes not to archive |
+| `EXCLUDE_PROJECTS` | Glob patterns of deployments not to archive, relative to `DEPLOY_ROOT` (`heracles/old-*`) |
 | `HOST_PATHS` | Host paths outside the deployments, such as `/etc/openvpn/server` |
 | `DEPLOY_ROOT` | Directory holding the deployments, relative to the remote home |
-| `PROJECTS` | Deployments to scan, relative to `DEPLOY_ROOT` |
 | `EXCLUDES` | Paths under `DEPLOY_ROOT` to leave out (build outputs) |
 | `PAUSE` | Containers paused while the deployment files are archived |
 | `HELPER_IMAGE` | Image used on the host to read volumes and root-owned files |
 | `KEEP_LAST` | Snapshots kept after each run (default: 10) |
 | `SSH_COMMAND` | SSH client, as a bash array (default: `(ssh)`) |
+| `POSTGRES`, `VOLUMES`, `PROJECTS` | Lists of earlier versions, no longer needed (see below) |
+
+### Discovery
+
+At each run, a read-only command sent over the same SSH connection lists on the host:
+
+- **Postgres**: every running container whose image is `postgres` or `postgres:<tag>`, with or without a registry (`registry.example/library/postgres:16`). Each is dumped with `pg_dump` through `docker exec`, never copied as files.
+- **Named volumes**: every volume of `docker volume ls`, archived whole, except the data volume of a dumped postgres container (mounted at its `PGDATA`, at `/var/lib/postgresql/data`, or at a parent of `PGDATA`): the dump is its consistent copy.
+- **Deployments**: every directory one or two levels under `DEPLOY_ROOT` (`app`, `heracles/app`) that holds a compose file (`compose*.yml`, `docker-compose*.yml`, or `.yaml`). A deployment inside another one is archived with it.
+
+To leave something out, add a bash glob pattern to `EXCLUDE_POSTGRES`, `EXCLUDE_VOLUMES` or `EXCLUDE_PROJECTS`. `*` also matches `/`, so `heracles/*` excludes every deployment under `heracles`.
+
+```sh
+EXCLUDE_VOLUMES=('*_redis' cache_data)
+EXCLUDE_PROJECTS=('heracles/old-*')
+```
+
+The run log names every item backed up and every item left out, with the pattern that excluded it: a new service shows up there on the next run. Check it after adding or removing a service.
+
+The `POSTGRES`, `VOLUMES` and `PROJECTS` lists of earlier versions still work: their items are added to what is found, even when an exclusion pattern matches them, and the run logs that the list is no longer needed. Remove them once the log shows that discovery finds the same items.
 
 ## Usage
 
@@ -133,7 +157,7 @@ On a freshly installed host, with Docker and the deployments cloned again from g
 tests/run.sh
 ```
 
-An integration test on the local Docker: `tests/fake-ssh` stands in for SSH, and the test sets up a fake host (a git deployment, a directory that is not a repository, a root-owned host path, a Postgres container, a volume, a container to pause) and a real restic repository. It checks the contents of a restored snapshot, retention, and that a failed run saves nothing. Needs Docker, restic and python3. Lint with `shellcheck -x heracles-backup remote.sh tests/*`.
+An integration test on the local Docker: `tests/fake-ssh` stands in for SSH, and the test sets up a fake host (a git deployment, a directory that is not a repository, a root-owned host path, a Postgres container, a volume, a container to pause) and a real restic repository. It checks the contents of a restored snapshot, retention, that a failed run saves nothing, and discovery (found and excluded projects, postgres containers and volumes, and what the log says). Real containers and volumes of the local Docker are excluded from the test runs by pattern. Needs Docker, restic and python3. Lint with `shellcheck -x heracles-backup remote.sh tests/*`.
 
 ## License
 

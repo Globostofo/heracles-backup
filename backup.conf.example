@@ -11,19 +11,26 @@ SOURCE_NAME=heracles
 RESTIC_REPOSITORY=/mnt/backup/heracles
 RESTIC_PASSWORD_FILE=$HOME/.config/heracles-backup/password
 
-# Containers running the official postgres image: plain SQL dump of POSTGRES_DB.
-POSTGRES=(heracles-auth-postgresql-1)
-# Docker named volumes, archived whole.
-VOLUMES=()
+# What to back up is found on the host at each run: every running container of the
+# official postgres image (plain SQL dump of POSTGRES_DB), every named volume
+# (archived whole, except the data volume of a dumped postgres) and every compose
+# project under DEPLOY_ROOT. These bash glob patterns leave some out; the run log
+# names each item found and each item excluded, with its pattern.
+EXCLUDE_POSTGRES=()
+EXCLUDE_VOLUMES=()          # for instance: ('*_redis' cache_data)
+EXCLUDE_PROJECTS=()         # relative to DEPLOY_ROOT, for instance: ('heracles/old-*')
+# The lists of earlier versions, POSTGRES, VOLUMES and PROJECTS, still work: their
+# items are added to what is found, even when excluded. They are no longer needed.
+
 # Host paths outside the deployments; root-owned files are fine.
 HOST_PATHS=(/etc/openvpn/server)
 
-# Directory holding the deployed repositories, relative to the remote home.
+# Directory holding the deployed repositories, relative to the remote home. The
+# deployments are its subdirectories, one or two levels down, that hold a compose
+# file (compose*.yml, docker-compose*.yml, or .yaml). From a git repository, only
+# the files git does not track are kept (.env, overrides, keys, data directories);
+# a directory that is not a git repository is kept whole.
 DEPLOY_ROOT=deployment
-# Deployments to scan, relative to DEPLOY_ROOT. From a git repository, only the files
-# git does not track are kept (.env, overrides, keys, data directories); a directory
-# that is not a git repository is kept whole.
-PROJECTS=(heracles/heracles-proxy heracles/heracles-auth heracles/heracles-portal)
 # Paths under DEPLOY_ROOT to leave out, such as build outputs.
 EXCLUDES=()
 # Containers paused while the deployment files are archived (SQLite databases...).

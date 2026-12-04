@@ -103,10 +103,71 @@ archive_files() {
 			tar --create --file=- --directory=/src --numeric-owner --null --files-from=-
 }
 
+# True for an official postgres image, with or without a registry, tag or digest.
+is_postgres_image() {
+	local image=${1##*/}
+	image=${image%%@*}
+	[[ ${image%%:*} == postgres ]]
+}
+
+# Lists what can be backed up, read-only, one tab-separated item per line:
+#   project  DIR                  compose project, relative to ROOT (depth 1 or 2)
+#   postgres CONTAINER            running container of the official postgres image
+#   pgdata   CONTAINER  VOLUME    named volume holding the data directory of a container
+#   volume   VOLUME               named volume
+# Usage: discover ROOT
+discover() {
+	local root=$1
+	[[ -d $root ]] || die "no such deploy root: $root"
+	# Permission errors on unreadable data directories are shown, not fatal.
+	(cd "$root" && find . -mindepth 2 -maxdepth 3 \( -type f -o -type l \) \( \
+		-name 'compose*.yml' -o -name 'compose*.yaml' -o \
+		-name 'docker-compose*.yml' -o -name 'docker-compose*.yaml' \) -print || true) |
+		sed -e 's|^\./||' -e 's|/[^/]*$||' | LC_ALL=C sort -u | sed 's/^/project\t/'
+
+	local containers kind name a b dir
+	local -A pgdata=()
+	mapfile -t containers < <(docker ps --quiet)
+	if ((${#containers[@]})); then
+		# One inspect for every running container: its image, then PGDATA, then its volume mounts.
+		docker inspect --format \
+			'{{$n := .Name}}image	{{$n}}	{{.Config.Image}}
+{{range .Config.Env}}env	{{$n}}	{{.}}
+{{end}}{{range .Mounts}}{{if eq .Type "volume"}}mount	{{$n}}	{{.Name}}	{{.Destination}}
+{{end}}{{end}}' "${containers[@]}" |
+			while IFS=$'\t' read -r kind name a b; do
+				name=${name#/}
+				case $kind in
+				image)
+					if is_postgres_image "$a"; then
+						printf 'postgres\t%s\n' "$name"
+					fi
+					;;
+				env)
+					if [[ $a == PGDATA=* ]]; then
+						pgdata[$name]=${a#PGDATA=}
+					fi
+					;;
+				mount)
+					# The volume holds the data directory, or a parent of it
+					# (postgres 18 images expect their volume at /var/lib/postgresql).
+					dir=${pgdata[$name]:-/var/lib/postgresql/data}
+					if [[ $b == /var/lib/postgresql/data || $b == "$dir" || $dir == "${b%/}"/* ]]; then
+						printf 'pgdata\t%s\t%s\n' "$name" "$a"
+					fi
+					;;
+				esac
+			done
+	fi
+
+	docker volume ls --quiet | LC_ALL=C sort | sed 's/^/volume\t/'
+}
+
 main() {
 	local command=${1:-}
 	shift || true
 	case $command in
+	discover) discover "$@" ;;
 	postgres) dump_postgres "$@" ;;
 	volume) archive_volume "$@" ;;
 	path) archive_path "$@" ;;
