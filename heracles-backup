@@ -47,6 +47,9 @@ load_config() {
 	[[ -v PROJECTS ]] || PROJECTS=()
 	[[ -v EXCLUDES ]] || EXCLUDES=()
 	[[ -v PAUSE ]] || PAUSE=()
+	[[ -v EXCLUDE_PROJECTS ]] || EXCLUDE_PROJECTS=()
+	[[ -v EXCLUDE_POSTGRES ]] || EXCLUDE_POSTGRES=()
+	[[ -v EXCLUDE_VOLUMES ]] || EXCLUDE_VOLUMES=()
 	export RESTIC_REPOSITORY RESTIC_PASSWORD_FILE
 	command -v restic >/dev/null || die "restic is not installed"
 }
@@ -82,6 +85,145 @@ fetch() {
 	[[ -s $output ]] || die "empty output for: $*"
 }
 
+# Prints the first of the glob PATTERNS that NAME matches; fails if none does.
+matching_pattern() {
+	local name=$1 pattern
+	shift
+	for pattern; do
+		# shellcheck disable=SC2053 # unquoted on purpose: a glob pattern
+		if [[ $name == $pattern ]]; then
+			printf '%s' "$pattern"
+			return 0
+		fi
+	done
+	return 1
+}
+
+contains() {
+	local item=$1 other
+	shift
+	for other; do
+		[[ $other == "$item" ]] && return 0
+	done
+	return 1
+}
+
+# Keeps the FOUND items that no EXCLUDE_LIST pattern matches, then adds the
+# items of LIST, the list of earlier configurations, which are always kept.
+# Usage: select_items KIND LIST RESULT FOUND...
+select_items() {
+	local kind=$1 list=$2 item pattern
+	local -n excluded_by=EXCLUDE_$2 listed=$2 result=$3
+	shift 3
+	result=()
+	for item; do
+		if pattern=$(matching_pattern "$item" "${excluded_by[@]}"); then
+			log "excluded $kind: $item (EXCLUDE_$list '$pattern')"
+		else
+			result+=("$item")
+		fi
+	done
+	((${#listed[@]})) || return 0
+	log "$list is no longer needed: every $kind is found at each run (EXCLUDE_$list leaves some out)"
+	for item in "${listed[@]}"; do
+		item=${item%/}
+		if ! contains "$item" "${result[@]}"; then
+			log "$kind: $item kept because listed in $list"
+			result+=("$item")
+		fi
+	done
+}
+
+# Finds on the host what to back up, and fills postgres, volumes and projects.
+discover_items() {
+	local discovery kind a b item i skip noroot=
+	local found_postgres=() found_volumes=() found_projects=() pgdata_containers=() pgdata_volumes=() orphans=()
+	discovery=$(remote discover "$DEPLOY_ROOT") || die "discovery failed on $SSH_HOST"
+	while IFS=$'\t' read -r kind a b; do
+		case $kind in
+		noroot) noroot=1 ;;
+		project) found_projects+=("$a") ;;
+		postgres) found_postgres+=("$a") ;;
+		pgdata) pgdata_containers+=("$a") && pgdata_volumes+=("$b") ;;
+		volume) found_volumes+=("$a") ;;
+		orphan) orphans+=("$a") ;;
+		esac
+	done <<<"$discovery"
+
+	select_items postgres POSTGRES postgres "${found_postgres[@]}"
+
+	# The data volume of a running database is never copied as files, even when
+	# the database is excluded: a copy of a running Postgres can be corrupt.
+	# Orphan anonymous volumes are left over by removed containers.
+	local candidates=() skipped=()
+	for item in "${found_volumes[@]}"; do
+		skip=
+		for i in "${!pgdata_volumes[@]}"; do
+			if [[ ${pgdata_volumes[i]} == "$item" ]]; then
+				skip=${pgdata_containers[i]}
+				break
+			fi
+		done
+		if [[ -n $skip ]]; then
+			if contains "$skip" "${postgres[@]}"; then
+				log "skipped volume: $item (postgres data of $skip, dumped instead)"
+			else
+				log "skipped volume: $item (postgres data of $skip, not dumped: a running database is never copied as files)"
+			fi
+			skipped+=("$item")
+		elif contains "$item" "${orphans[@]}"; then
+			log "skipped volume: $item (anonymous, unused)"
+			skipped+=("$item")
+		else
+			candidates+=("$item")
+		fi
+	done
+	select_items volume VOLUMES volumes "${candidates[@]}"
+	# A listed volume is kept, except the data volume of a running database.
+	local kept=()
+	for item in "${volumes[@]}"; do
+		if contains "$item" "${pgdata_volumes[@]}"; then
+			log "skipped listed volume: $item (postgres data of a running container)"
+		else
+			kept+=("$item")
+		fi
+	done
+	volumes=("${kept[@]}")
+
+	if [[ -n $noroot ]]; then
+		log "warning: deploy root $DEPLOY_ROOT not found on $SSH_HOST: deployments skipped"
+		projects=()
+		return 0
+	fi
+	select_items deployment PROJECTS projects "${found_projects[@]}"
+	# A project inside another one is archived with it.
+	local outer=()
+	for item in "${projects[@]}"; do
+		skip=
+		for i in "${projects[@]}"; do
+			[[ $item == "$i"/* ]] && skip=$i && break
+		done
+		if [[ -n $skip ]]; then
+			log "deployment: $item is archived with $skip"
+		else
+			outer+=("$item")
+		fi
+	done
+	local selected=("${projects[@]}")
+	projects=("${outer[@]}")
+	# An excluded project inside a selected one is left out of its archive.
+	for item in "${found_projects[@]}"; do
+		contains "$item" "${selected[@]}" && continue
+		for i in "${projects[@]}"; do
+			if [[ $item == "$i"/* ]]; then
+				log "deployment: $item left out of the archive of $i"
+				project_excludes+=("$item")
+				break
+			fi
+		done
+	done
+}
+
 cleanup() {
 	"${SSH_COMMAND[@]}" "${ssh_options[@]}" -O exit "$SSH_HOST" >/dev/null 2>&1 || true
 	rm -rf "$work"
@@ -102,12 +244,16 @@ cmd_run() {
 	"${SSH_COMMAND[@]}" "${ssh_options[@]}" -o ConnectTimeout=10 "$SSH_HOST" true ||
 		die "cannot reach $SSH_HOST (is the VPN connected?)"
 
+	log "discovering what to back up"
+	local postgres=() volumes=() projects=() project_excludes=()
+	discover_items
+
 	local item name
-	for item in "${POSTGRES[@]}"; do
+	for item in "${postgres[@]}"; do
 		log "postgres: $item"
 		fetch "$work/data/postgres/$item.sql" postgres "$item"
 	done
-	for item in "${VOLUMES[@]}"; do
+	for item in "${volumes[@]}"; do
 		log "volume: $item"
 		fetch "$work/data/volumes/$item.tar" volume "$item" "$HELPER_IMAGE"
 	done
@@ -116,12 +262,12 @@ cmd_run() {
 		name=${item#/}
 		fetch "$work/data/paths/${name//\//_}.tar" path "$item" "$HELPER_IMAGE"
 	done
-	if ((${#PROJECTS[@]})); then
-		log "deployment files: ${PROJECTS[*]}"
+	if ((${#projects[@]})); then
+		log "deployment files: ${projects[*]}"
 		local args=()
 		for item in "${PAUSE[@]}"; do args+=(--pause "$item"); done
-		for item in "${EXCLUDES[@]}"; do args+=(--exclude "$item"); done
-		fetch "$work/data/deployment.tar" files "$DEPLOY_ROOT" "$HELPER_IMAGE" "${args[@]}" "${PROJECTS[@]}"
+		for item in "${EXCLUDES[@]}" "${project_excludes[@]}"; do args+=(--exclude "$item"); done
+		fetch "$work/data/deployment.tar" files "$DEPLOY_ROOT" "$HELPER_IMAGE" "${args[@]}" "${projects[@]}"
 	fi
 
 	log "saving the snapshot"

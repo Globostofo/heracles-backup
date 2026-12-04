@@ -103,10 +103,105 @@ archive_files() {
 			tar --create --file=- --directory=/src --numeric-owner --null --files-from=-
 }
 
+# True for an official postgres image, with or without a registry, tag or digest.
+is_postgres_image() {
+	local image=${1##*/}
+	image=${image%%@*}
+	[[ ${image%%:*} == postgres ]]
+}
+
+# Prints, for the running CONTAINERS, their image, then PGDATA, then their
+# volume mounts, one tab-separated line each. A container that stopped since it
+# was listed makes `docker inspect` fail: the running containers are then listed
+# again and inspected once more.
+inspect_running() {
+	# shellcheck disable=SC2016 # a Go template, not a shell expression
+	local format='{{$n := .Name}}image	{{$n}}	{{.Config.Image}}
+{{range .Config.Env}}env	{{$n}}	{{.}}
+{{end}}{{range .Mounts}}{{if eq .Type "volume"}}mount	{{$n}}	{{.Name}}	{{.Destination}}
+{{end}}{{end}}'
+	local output containers
+	if output=$(docker inspect --format "$format" "$@" 2>/dev/null); then
+		printf '%s\n' "$output"
+		return 0
+	fi
+	mapfile -t containers < <(docker ps --quiet)
+	((${#containers[@]})) || return 0
+	docker inspect --format "$format" "${containers[@]}"
+}
+
+# Lists what can be backed up, read-only, one tab-separated item per line:
+#   noroot   ROOT                 ROOT does not exist: no project is listed
+#   project  DIR                  compose project, relative to ROOT (depth 1 or 2)
+#   postgres CONTAINER            running container of the official postgres image
+#   pgdata   CONTAINER  VOLUME    volume holding the data directory of a running container
+#   volume   VOLUME               volume
+#   orphan   VOLUME               anonymous volume used by no container, running or stopped
+# Usage: discover ROOT
+discover() {
+	local root=$1
+	if [[ -d $root ]]; then
+		# Permission errors on unreadable data directories are shown, not fatal.
+		(cd "$root" && find . -mindepth 2 -maxdepth 3 \( -type f -o -type l \) \( \
+			-name 'compose*.yml' -o -name 'compose*.yaml' -o \
+			-name 'docker-compose*.yml' -o -name 'docker-compose*.yaml' \) -print || true) |
+			sed -e 's|^\./||' -e 's|/[^/]*$||' | LC_ALL=C sort -u | sed 's/^/project\t/'
+	else
+		printf 'noroot\t%s\n' "$root"
+	fi
+
+	local containers kind name a b dir inspected
+	local -A pgdata=()
+	mapfile -t containers < <(docker ps --quiet)
+	if ((${#containers[@]})); then
+		inspected=$(inspect_running "${containers[@]}")
+		while IFS=$'\t' read -r kind name a b; do
+			name=${name#/}
+			case $kind in
+			image)
+				if is_postgres_image "$a"; then
+					printf 'postgres\t%s\n' "$name"
+				fi
+				;;
+			env)
+				if [[ $a == PGDATA=* ]]; then
+					pgdata[$name]=${a#PGDATA=}
+				fi
+				;;
+			mount)
+				# The volume holds the data directory, or a parent of it
+				# (postgres 18 images expect their volume at /var/lib/postgresql).
+				dir=${pgdata[$name]:-/var/lib/postgresql/data}
+				if [[ $b == /var/lib/postgresql/data || $b == "$dir" || $dir == "${b%/}"/* ]]; then
+					printf 'pgdata\t%s\t%s\n' "$name" "$a"
+				fi
+				;;
+			esac
+		done <<<"$inspected"
+	fi
+
+	docker volume ls --quiet | LC_ALL=C sort | sed 's/^/volume\t/'
+
+	# Anonymous: a hash name, or the label Docker sets on the volumes it creates
+	# for a `VOLUME` of an image or a `-v /path`. Dangling: used by no container.
+	local volume
+	local -A labelled=()
+	while IFS= read -r volume; do
+		labelled[$volume]=1
+	done < <(docker volume ls --quiet --filter label=com.docker.volume.anonymous)
+	docker volume ls --quiet --filter dangling=true | LC_ALL=C sort |
+		while IFS= read -r volume; do
+			if [[ -n ${labelled[$volume]:-} || $volume =~ ^[0-9a-f]{64}$ ]]; then
+				printf 'orphan\t%s\n' "$volume"
+			fi
+		done
+}
+
 main() {
 	local command=${1:-}
 	shift || true
 	case $command in
+	discover) discover "$@" ;;
 	postgres) dump_postgres "$@" ;;
 	volume) archive_volume "$@" ;;
 	path) archive_path "$@" ;;
