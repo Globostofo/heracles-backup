@@ -19,12 +19,14 @@ die() {
 	exit 1
 }
 
-# Plain SQL dump of a container running the official postgres image.
+# Plain SQL dump of a container running the official postgres image. Without
+# POSTGRES_USER, the image creates the user postgres and a database of that name.
 dump_postgres() {
 	local container=$1
 	# shellcheck disable=SC2016 # expanded inside the container
 	docker exec "$container" sh -c \
-		'exec pg_dump --username="$POSTGRES_USER" --dbname="${POSTGRES_DB:-$POSTGRES_USER}" --clean --if-exists'
+		'user=${POSTGRES_USER:-postgres}
+		exec pg_dump --username="$user" --dbname="${POSTGRES_DB:-$user}" --clean --if-exists'
 }
 
 # tar of a whole named volume.
@@ -79,16 +81,22 @@ archive_files() {
 	done
 	((${#projects[@]})) || die "no project to archive"
 
-	local list
+	# Each project is archived with its own rule: a project nested in another
+	# one is left out of the outer project's files and listed on its own.
+	local list project other nested=()
 	list=$(
 		for project in "${projects[@]}"; do
-			list_project_files "$root" "$project"
-		done | while IFS= read -r -d '' file; do
-			for exclude in "${excludes[@]}"; do
-				[[ $file == "$exclude" || $file == "$exclude"/* ]] && continue 2
+			nested=()
+			for other in "${projects[@]}"; do
+				[[ $other == "$project"/* ]] && nested+=("$other")
 			done
-			printf '%s\n' "$file"
-		done
+			list_project_files "$root" "$project" | while IFS= read -r -d '' file; do
+				for exclude in "${excludes[@]}" "${nested[@]}"; do
+					[[ $file == "$exclude" || $file == "$exclude"/* ]] && continue 2
+				done
+				printf '%s\n' "$file"
+			done || exit 1
+		done | awk '!seen[$0]++'
 	)
 	[[ -n $list ]] || die "no file to archive under $root"
 
@@ -134,7 +142,9 @@ inspect_running() {
 #   noroot   ROOT                 ROOT does not exist: no project is listed
 #   project  DIR                  compose project, relative to ROOT (depth 1 or 2)
 #   postgres CONTAINER            running container of the official postgres image
-#   pgdata   CONTAINER  VOLUME    volume holding the data directory of a running container
+#   pglike   CONTAINER            running container of another image that sets PGDATA
+#   pgdata   CONTAINER  VOLUME    volume holding the data directory of a container
+#                                 of either kind
 #   volume   VOLUME               volume
 #   orphan   VOLUME               anonymous volume used by no container, running or stopped
 # Usage: discover ROOT
@@ -151,7 +161,7 @@ discover() {
 	fi
 
 	local containers kind name a b dir inspected
-	local -A pgdata=()
+	local -A pgdata=() recognised=()
 	mapfile -t containers < <(docker ps --quiet)
 	if ((${#containers[@]})); then
 		inspected=$(inspect_running "${containers[@]}")
@@ -160,19 +170,29 @@ discover() {
 			case $kind in
 			image)
 				if is_postgres_image "$a"; then
+					recognised[$name]=1
 					printf 'postgres\t%s\n' "$name"
 				fi
 				;;
 			env)
 				if [[ $a == PGDATA=* ]]; then
 					pgdata[$name]=${a#PGDATA=}
+					[[ -n ${recognised[$name]:-} ]] || printf 'pglike\t%s\n' "$name"
 				fi
 				;;
 			mount)
-				# The volume holds the data directory, or a parent of it
+				# Only for a postgres container, recognised or setting PGDATA:
+				# the volume holds the data directory, or a parent of it
 				# (postgres 18 images expect their volume at /var/lib/postgresql).
-				dir=${pgdata[$name]:-/var/lib/postgresql/data}
-				if [[ $b == /var/lib/postgresql/data || $b == "$dir" || $dir == "${b%/}"/* ]]; then
+				if [[ -n ${recognised[$name]:-} ]]; then
+					dir=${pgdata[$name]:-/var/lib/postgresql/data}
+					[[ $b == /var/lib/postgresql/data ]] && dir=$b
+				elif [[ -n ${pgdata[$name]:-} ]]; then
+					dir=${pgdata[$name]}
+				else
+					continue
+				fi
+				if [[ $b == "$dir" || $dir == "${b%/}"/* ]]; then
 					printf 'pgdata\t%s\t%s\n' "$name" "$a"
 				fi
 				;;

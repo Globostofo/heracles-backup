@@ -138,12 +138,14 @@ select_items() {
 discover_items() {
 	local discovery kind a b item i skip noroot=
 	local found_postgres=() found_volumes=() found_projects=() pgdata_containers=() pgdata_volumes=() orphans=()
+	local pglike=()
 	discovery=$(remote discover "$DEPLOY_ROOT") || die "discovery failed on $SSH_HOST"
 	while IFS=$'\t' read -r kind a b; do
 		case $kind in
 		noroot) noroot=1 ;;
 		project) found_projects+=("$a") ;;
 		postgres) found_postgres+=("$a") ;;
+		pglike) pglike+=("$a") ;;
 		pgdata) pgdata_containers+=("$a") && pgdata_volumes+=("$b") ;;
 		volume) found_volumes+=("$a") ;;
 		orphan) orphans+=("$a") ;;
@@ -151,6 +153,12 @@ discover_items() {
 	done <<<"$discovery"
 
 	select_items postgres POSTGRES postgres "${found_postgres[@]}"
+	# Another image setting PGDATA (PostGIS, TimescaleDB...) may not be the
+	# official one: only its owner can say how to dump it.
+	for item in "${pglike[@]}"; do
+		contains "$item" "${postgres[@]}" ||
+			log "warning: $item sets PGDATA but is not a recognised postgres image: neither dumped nor copied, list it in POSTGRES"
+	done
 
 	# The data volume of a running database is never copied as files, even when
 	# the database is excluded: a copy of a running Postgres can be corrupt.
@@ -196,24 +204,19 @@ discover_items() {
 		return 0
 	fi
 	select_items deployment PROJECTS projects "${found_projects[@]}"
-	# A project inside another one is archived with it.
-	local outer=()
+	# A project inside another one keeps its own rule: remote.sh leaves it out
+	# of the outer project's files.
 	for item in "${projects[@]}"; do
-		skip=
 		for i in "${projects[@]}"; do
-			[[ $item == "$i"/* ]] && skip=$i && break
+			if [[ $item == "$i"/* ]]; then
+				log "deployment: $item is archived on its own, left out of the files of $i"
+				break
+			fi
 		done
-		if [[ -n $skip ]]; then
-			log "deployment: $item is archived with $skip"
-		else
-			outer+=("$item")
-		fi
 	done
-	local selected=("${projects[@]}")
-	projects=("${outer[@]}")
 	# An excluded project inside a selected one is left out of its archive.
 	for item in "${found_projects[@]}"; do
-		contains "$item" "${selected[@]}" && continue
+		contains "$item" "${projects[@]}" && continue
 		for i in "${projects[@]}"; do
 			if [[ $item == "$i"/* ]]; then
 				log "deployment: $item left out of the archive of $i"
@@ -248,10 +251,19 @@ cmd_run() {
 	local postgres=() volumes=() projects=() project_excludes=()
 	discover_items
 
-	local item name
+	# A listed database that cannot be dumped stops the run; a discovered one is
+	# left out of the snapshot, and the run fails once the rest is saved.
+	local item name failed=()
 	for item in "${postgres[@]}"; do
 		log "postgres: $item"
-		fetch "$work/data/postgres/$item.sql" postgres "$item"
+		if contains "$item" "${POSTGRES[@]%/}"; then
+			fetch "$work/data/postgres/$item.sql" postgres "$item"
+		elif ! remote postgres "$item" >"$work/data/postgres/$item.sql" ||
+			[[ ! -s $work/data/postgres/$item.sql ]]; then
+			log "error: postgres dump of $item failed: left out of the snapshot"
+			rm -f "$work/data/postgres/$item.sql"
+			failed+=("$item")
+		fi
 	done
 	for item in "${volumes[@]}"; do
 		log "volume: $item"
@@ -276,6 +288,9 @@ cmd_run() {
 	restic forget --host "$SOURCE_NAME" --tag "$tag" --keep-last "$KEEP_LAST" --prune
 	log "checking the repository"
 	restic check
+	if ((${#failed[@]})); then
+		die "postgres dump failed for: ${failed[*]} (the snapshot holds everything else)"
+	fi
 }
 
 cmd_restore() {
