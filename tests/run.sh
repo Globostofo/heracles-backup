@@ -21,6 +21,8 @@ cleanup() {
 	docker volume rm "$id-vol" "$id-newvol" "${id}_redis" "$id-pgdata" >/dev/null 2>&1 || true
 	docker rm -fv "$id-pg-skipdb" "$id-hiddendb" "$id-anonapp" "$id-anonstopped" "$id-vanish" >/dev/null 2>&1 || true
 	docker volume rm "$id-skippgdata" ${orphan:+"$orphan"} >/dev/null 2>&1 || true
+	docker rm -fv "$id-nouser" "$id-brokendb" "$id-sidecar" "$id-pglike" >/dev/null 2>&1 || true
+	docker volume rm "$id-libvol" >/dev/null 2>&1 || true
 	docker rmi "$id-pg" >/dev/null 2>&1 || true
 	# Root-owned files created through Docker.
 	docker run --rm -v "$tmp":/tmp/t "$image" rm -rf /tmp/t/home/etc >/dev/null 2>&1 || true
@@ -423,5 +425,110 @@ check "run succeeds when a container vanishes during discovery" "$vanish_ok"
 data=$tmp/out5$tmp/run/heracles-backup/data
 check "databases are dumped when a container vanishes" dump_holds "$id-newdb" hello-from-newdb
 ((failures == 0)) || fail "$failures edge-case check(s) failed"
+
+echo "# discovery follow-ups"
+# A postgres started without POSTGRES_USER: its user and database are postgres.
+docker run -d --name "$id-nouser" -e POSTGRES_PASSWORD=test postgres:16-alpine >/dev/null
+# A postgres whose dump fails, deterministically: its POSTGRES_DB is dropped, so
+# pg_dump --dbname=appdb gets 'database "appdb" does not exist' while the
+# container keeps running.
+start_postgres "$id-brokendb"
+for _ in $(seq 60); do
+	docker exec "$id-nouser" pg_isready -U postgres -d postgres >/dev/null 2>&1 && break
+	sleep 1
+done
+sleep 2 # the official image restarts once after its first initialisation
+for _ in $(seq 30); do
+	docker exec "$id-nouser" psql -U postgres -d postgres -qc "create table t (v text); insert into t values ('hello-from-nouser')" 2>/dev/null && break
+	sleep 1
+done
+wait_postgres "$id-brokendb" hello-from-brokendb
+docker exec "$id-brokendb" dropdb -U app appdb
+# A sidecar that is not a postgres, its named volume mounted at /var/lib.
+docker volume create "$id-libvol" >/dev/null
+docker run --rm -v "$id-libvol":/v "$image" sh -c "echo $id-libvol >/v/token"
+docker run -d --name "$id-sidecar" -v "$id-libvol":/var/lib "$image" sleep infinity >/dev/null
+# A postgres-like container discovery cannot recognise (retagged image, PGDATA
+# set by the image), not listed in POSTGRES.
+docker run -d --name "$id-pglike" -e POSTGRES_PASSWORD=test "$id-pg" >/dev/null
+pglike_volume=$(docker inspect -f '{{range .Mounts}}{{.Name}}{{end}}' "$id-pglike")
+# A git project holding a nested compose project that is its own git repository.
+mkdir -p "$home/nest/gitparent"
+(
+	cd "$home/nest/gitparent"
+	git init -q
+	echo services: >compose.yml
+	git add .
+	git -c user.name=test -c user.email=test@example.com commit -qm init
+	echo SECRET=gitparent >.env
+	mkdir child && cd child
+	git init -q
+	echo services: >compose.yml
+	echo tracked >tracked.txt
+	git add .
+	git -c user.name=test -c user.email=test@example.com commit -qm init
+	echo SECRET=child >.env
+)
+
+# Each run lets through only the items of its case.
+cat >"$tmp/followups.conf" <<EOF
+SSH_COMMAND=("$PWD/tests/fake-ssh")
+SSH_HOST=test-host
+SOURCE_NAME=test-followups
+RESTIC_REPOSITORY=$tmp/repo
+RESTIC_PASSWORD_FILE=$tmp/secret/password
+DEPLOY_ROOT=nest
+EXCLUDE_POSTGRES=('*')
+EXCLUDE_VOLUMES=($(allowed_only_patterns "$id-libvol" "$pglike_volume"))
+HELPER_IMAGE=$image
+KEEP_LAST=2
+EOF
+sed -e 's/^SOURCE_NAME=.*/SOURCE_NAME=test-nouser/' -e '/^EXCLUDE_/d' "$tmp/followups.conf" >"$tmp/nouser.conf"
+cat >>"$tmp/nouser.conf" <<EOF
+EXCLUDE_PROJECTS=('*')
+EXCLUDE_POSTGRES=($(allowed_only_patterns "$id-nouser"))
+EXCLUDE_VOLUMES=('*')
+EOF
+sed -e 's/^SOURCE_NAME=.*/SOURCE_NAME=test-broken/' -e '/^EXCLUDE_POSTGRES=/d' "$tmp/nouser.conf" >"$tmp/broken.conf"
+echo "EXCLUDE_POSTGRES=($(allowed_only_patterns "$id-db" "$id-brokendb"))" >>"$tmp/broken.conf"
+
+followups_ok=true nouser_ok=true broken_failed=false
+run_and_restore "$tmp/followups.conf" "$tmp/followups.log" "$tmp/out6" || followups_ok=false
+run_and_restore "$tmp/nouser.conf" "$tmp/nouser.log" "$tmp/out7" || nouser_ok=false
+# The run with a failing dump must fail, yet save the snapshot of the rest.
+if HERACLES_BACKUP_CONFIG=$tmp/broken.conf ./heracles-backup run >"$tmp/broken.log" 2>&1; then
+	echo "# run with broken.conf succeeded:" && sed 's/^/#   /' "$tmp/broken.log"
+else
+	broken_failed=true
+fi
+HERACLES_BACKUP_CONFIG=$tmp/broken.conf ./heracles-backup restore "$tmp/out8" >/dev/null 2>&1 || true
+
+# A line of LOG naming CONTAINER and calling it an error or a failure.
+failure_logged() { grep -qiE 'error|fail' <<<"$(grep -F -- "$2" "$1")"; }
+# A line of LOG naming CONTAINER and calling it a warning.
+warning_logged() { grep -qi warn <<<"$(grep -F -- "$2" "$1")"; }
+not_in_deployment() { ! in_deployment "$1"; }
+
+check "follow-up discovery run succeeds" "$followups_ok"
+data=$tmp/out6$tmp/run/heracles-backup/data
+deployment=$(tar -tf "$data/deployment.tar" 2>/dev/null | LC_ALL=C sort || true)
+check "git parent project keeps its untracked file" in_deployment gitparent/.env
+check "nested git repository keeps its untracked file" in_deployment gitparent/child/.env
+check "tracked file of a nested git repository is not archived" not_in_deployment gitparent/child/tracked.txt
+check "git directory of a nested git repository is not archived" no_deployment_under gitparent/child/.git
+check "volume of a non-postgres container mounted at /var/lib is archived" volume_holds "$id-libvol"
+check "log warns about the unrecognised postgres-like container" warning_logged "$tmp/followups.log" "$id-pglike"
+check "data volume of the unrecognised postgres-like container is not archived" \
+	test ! -e "$data/volumes/$pglike_volume.tar"
+
+check "run with a postgres started without POSTGRES_USER succeeds" "$nouser_ok"
+data=$tmp/out7$tmp/run/heracles-backup/data
+check "postgres started without POSTGRES_USER is dumped" dump_holds "$id-nouser" hello-from-nouser
+
+check "run with a failing dump exits non-zero" "$broken_failed"
+data=$tmp/out8$tmp/run/heracles-backup/data
+check "snapshot is saved with the other dumps when one dump fails" dump_holds "$id-db" hello-from-db
+check "log names the failed dump" failure_logged "$tmp/broken.log" "$id-brokendb"
+((failures == 0)) || fail "$failures follow-up check(s) failed"
 
 echo "all tests passed"
