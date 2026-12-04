@@ -94,8 +94,12 @@ $EDITOR backup.conf                  # host, repository, what to back up
 At each run, a read-only command sent over the same SSH connection lists on the host:
 
 - **Postgres**: every running container whose image is `postgres` or `postgres:<tag>`, with or without a registry (`registry.example/library/postgres:16`). Each is dumped with `pg_dump` through `docker exec`, never copied as files.
-- **Named volumes**: every volume of `docker volume ls`, archived whole, except the data volume of a dumped postgres container (mounted at its `PGDATA`, at `/var/lib/postgresql/data`, or at a parent of `PGDATA`): the dump is its consistent copy.
-- **Deployments**: every directory one or two levels under `DEPLOY_ROOT` (`app`, `heracles/app`) that holds a compose file (`compose*.yml`, `docker-compose*.yml`, or `.yaml`). A deployment inside another one is archived with it.
+- **Volumes**: every volume of `docker volume ls`, archived whole, except:
+  - the data volume of any running postgres container (mounted at its `PGDATA`, at `/var/lib/postgresql/data`, or at a parent of `PGDATA`), whether the container is dumped or excluded by `EXCLUDE_POSTGRES`: the files of a running Postgres are never copied, the dump is the only copy of its data. This holds even for a volume listed in `VOLUMES`.
+  - an anonymous volume (hash name or `com.docker.volume.anonymous` label) that no container uses, running or stopped: what a removed container left behind. An anonymous volume still used by a container is archived.
+
+  Both are logged as `skipped volume: <volume> (<reason>)`.
+- **Deployments**: every directory one or two levels under `DEPLOY_ROOT` (`app`, `heracles/app`) that holds a compose file (`compose*.yml`, `docker-compose*.yml`, or `.yaml`). A deployment inside another one is archived with it, unless `EXCLUDE_PROJECTS` excludes it: it is then left out of its parent's archive. If `DEPLOY_ROOT` does not exist on the host, the run logs a warning and skips the deployments; databases and volumes are still backed up.
 
 To leave something out, add a bash glob pattern to `EXCLUDE_POSTGRES`, `EXCLUDE_VOLUMES` or `EXCLUDE_PROJECTS`. `*` also matches `/`, so `heracles/*` excludes every deployment under `heracles`.
 
@@ -157,7 +161,7 @@ On a freshly installed host, with Docker and the deployments cloned again from g
 tests/run.sh
 ```
 
-An integration test on the local Docker: `tests/fake-ssh` stands in for SSH, and the test sets up a fake host (a git deployment, a directory that is not a repository, a root-owned host path, a Postgres container, a volume, a container to pause) and a real restic repository. It checks the contents of a restored snapshot, retention, that a failed run saves nothing, and discovery (found and excluded projects, postgres containers and volumes, and what the log says). Real containers and volumes of the local Docker are excluded from the test runs by pattern. Needs Docker, restic and python3. Lint with `shellcheck -x heracles-backup remote.sh tests/*`.
+An integration test on the local Docker: `tests/fake-ssh` stands in for SSH, and the test sets up a fake host (a git deployment, a directory that is not a repository, a root-owned host path, a Postgres container, a volume, a container to pause) and a real restic repository. It checks the contents of a restored snapshot, retention, that a failed run saves nothing, and discovery (found and excluded projects, postgres containers and volumes, and what the log says), with its edge cases: postgres data volumes, anonymous volumes, listed items discovery cannot find, excluded nested projects, a missing deploy root and a container that stops during discovery. Real containers and volumes of the local Docker are excluded from the test runs by pattern. Needs Docker, restic and python3. Lint with `shellcheck -x heracles-backup remote.sh tests/*`.
 
 ## License
 

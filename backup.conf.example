@@ -12,9 +12,9 @@ RESTIC_REPOSITORY=/mnt/backup/heracles
 RESTIC_PASSWORD_FILE=$HOME/.config/heracles-backup/password
 
 # What to back up is found on the host at each run: every running container of the
-# official postgres image (plain SQL dump of POSTGRES_DB), every named volume
-# (archived whole, except the data volume of a dumped postgres) and every compose
-# project under DEPLOY_ROOT. These bash glob patterns leave some out; the run log
+# official postgres image (plain SQL dump of POSTGRES_DB), every volume (archived
+# whole, except the data volume of any running postgres and the anonymous volumes
+# no container uses) and every compose project under DEPLOY_ROOT. These bash glob patterns leave some out; the run log
 # names each item found and each item excluded, with its pattern.
 EXCLUDE_POSTGRES=()
 EXCLUDE_VOLUMES=()          # for instance: ('*_redis' cache_data)
