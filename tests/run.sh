@@ -19,10 +19,14 @@ cleanup() {
 	# -v: also the anonymous data volumes of the postgres containers.
 	docker rm -fv "$id-db" "$id-app" "$id-newdb" "$id-skipdb" >/dev/null 2>&1 || true
 	docker volume rm "$id-vol" "$id-newvol" "${id}_redis" "$id-pgdata" >/dev/null 2>&1 || true
+	docker rm -fv "$id-pg-skipdb" "$id-hiddendb" "$id-anonapp" "$id-anonstopped" "$id-vanish" >/dev/null 2>&1 || true
+	docker volume rm "$id-skippgdata" ${orphan:+"$orphan"} >/dev/null 2>&1 || true
+	docker rmi "$id-pg" >/dev/null 2>&1 || true
 	# Root-owned files created through Docker.
 	docker run --rm -v "$tmp":/tmp/t "$image" rm -rf /tmp/t/home/etc >/dev/null 2>&1 || true
 	rm -rf "$tmp"
 }
+orphan=
 trap cleanup EXIT
 
 # Glob patterns matching every name that does not start with PREFIX, quoted for
@@ -35,6 +39,47 @@ not_prefixed_patterns() {
 	for ((i = 0; i < ${#prefix}; i++)); do
 		printf '%q ' "${prefix:0:i}[!${prefix:i:1}]*"
 		((i)) && printf '%q ' "${prefix:0:i}"
+	done
+}
+
+# Like not_prefixed_patterns, for several allowed names at once: glob patterns
+# matching every name except the ALLOWED ones, where an entry ending in * allows
+# every name it prefixes. Lets the test reach its own anonymous volumes (hash
+# names) while every other volume of the Docker host stays excluded.
+# Usage: allowed_only_patterns ALLOWED...
+allowed_only_patterns() {
+	allowed_only_from "" "$@"
+}
+allowed_only_from() {
+	local stem=$1 entry rest exact='' chars='' c
+	shift
+	local -A next=()
+	for entry; do
+		rest=${entry:${#stem}}
+		if [[ $rest == '*' ]]; then
+			return 0
+		elif [[ -z $rest ]]; then
+			exact=1
+		else
+			next[${rest:0:1}]=1
+		fi
+	done
+	[[ -n $stem && -z $exact ]] && printf '%q ' "$stem"
+	if ((${#next[@]} == 0)); then
+		printf '%q ' "$stem?*"
+		return 0
+	fi
+	# '-' first so that it is not read as a range.
+	for c in "${!next[@]}"; do
+		[[ $c == - ]] && chars=-$chars || chars+=$c
+	done
+	printf '%q ' "${stem}[!${chars}]*"
+	for c in "${!next[@]}"; do
+		local sub=()
+		for entry; do
+			[[ $entry == "$stem$c"* ]] && sub+=("$entry")
+		done
+		allowed_only_from "$stem$c" "${sub[@]}"
 	done
 }
 
@@ -252,5 +297,131 @@ check "log names the excluded postgres and its pattern" logged "$id-skipdb" '*-s
 check "log names the excluded volume and its pattern" logged "${id}_redis" '*_redis'
 check "old list variables are reported as no longer needed" grep -qi 'no longer needed' "$tmp/run.log"
 ((failures == 0)) || fail "$failures discovery check(s) failed"
+
+echo "# discovery edge cases"
+# A running postgres excluded by EXCLUDE_POSTGRES, its data in a named volume.
+start_postgres "$id-pg-skipdb" -v "$id-skippgdata":/var/lib/postgresql/data
+# A postgres that discovery cannot recognise (image not named postgres), listed in POSTGRES.
+docker tag postgres:16-alpine "$id-pg"
+docker run -d --name "$id-hiddendb" -e POSTGRES_PASSWORD=test -e POSTGRES_USER=app -e POSTGRES_DB=appdb "$id-pg" >/dev/null
+wait_postgres "$id-pg-skipdb" hello-from-pg-skipdb
+wait_postgres "$id-hiddendb" hello-from-hiddendb
+# Anonymous volumes: one used by a running container, one by a stopped one, one
+# used by none (created like Docker creates them: hash name and anonymous label).
+docker run -d --name "$id-anonapp" -v /data "$image" sleep infinity >/dev/null
+docker create --name "$id-anonstopped" -v /data "$image" true >/dev/null
+orphan=$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')
+docker volume create --label com.docker.volume.anonymous= "$orphan" >/dev/null
+anon_running=$(docker inspect -f '{{range .Mounts}}{{.Name}}{{end}}' "$id-anonapp")
+anon_stopped=$(docker inspect -f '{{range .Mounts}}{{.Name}}{{end}}' "$id-anonstopped")
+for volume in "$anon_running" "$anon_stopped" "$orphan"; do
+	docker run --rm -v "$volume":/v "$image" sh -c "echo $volume >/v/token"
+done
+# A compose project holding a nested compose project excluded by EXCLUDE_PROJECTS.
+mkdir -p "$home/deploy/parent/skipchild"
+echo SECRET=parent >"$home/deploy/parent/.env"
+echo services: >"$home/deploy/parent/compose.yml"
+echo SECRET=skipchild >"$home/deploy/parent/skipchild/.env"
+echo services: >"$home/deploy/parent/skipchild/compose.yml"
+
+# EXCLUDE_VOLUMES lets only the test's own volumes through: those with its
+# prefix and its anonymous volumes, named after their creation.
+cat >"$tmp/edge.conf" <<EOF
+SSH_COMMAND=("$PWD/tests/fake-ssh")
+SSH_HOST=test-host
+SOURCE_NAME=test-edge
+RESTIC_REPOSITORY=$tmp/repo
+RESTIC_PASSWORD_FILE=$tmp/secret/password
+DEPLOY_ROOT=deploy
+EXCLUDES=(app/build)
+PROJECTS=(notcompose)
+POSTGRES=($id-hiddendb)
+EXCLUDE_PROJECTS=('skip*' 'heracles/old-*' 'parent/skip*')
+EXCLUDE_POSTGRES=('*-skipdb' $(not_prefixed_patterns "$id"))
+EXCLUDE_VOLUMES=('*_redis' $(allowed_only_patterns "$id*" "$anon_running" "$anon_stopped" "$orphan"))
+HELPER_IMAGE=$image
+KEEP_LAST=2
+EOF
+# A deploy root that does not exist.
+sed -e 's/^SOURCE_NAME=.*/SOURCE_NAME=test-noroot/' -e 's/^DEPLOY_ROOT=.*/DEPLOY_ROOT=no-such-root/' \
+	-e '/^PROJECTS=/d' -e '/^POSTGRES=/d' -e '/^EXCLUDE_VOLUMES=/d' "$tmp/edge.conf" >"$tmp/noroot.conf"
+echo "EXCLUDE_VOLUMES=($(not_prefixed_patterns "$id"))" >>"$tmp/noroot.conf"
+# A container that stops between `docker ps` and what discovery does next:
+# a docker wrapper on the fake host removes it right after the first `docker ps`.
+sed -e 's/^SOURCE_NAME=.*/SOURCE_NAME=test-vanish/' -e 's/^DEPLOY_ROOT=.*/DEPLOY_ROOT=deploy/' \
+	-e "s/^EXCLUDE_PROJECTS=.*/EXCLUDE_PROJECTS=('*')/" "$tmp/noroot.conf" >"$tmp/vanish.conf"
+docker run -d --name "$id-vanish" "$image" sleep infinity >/dev/null
+mkdir "$tmp/shim"
+real_docker=$(command -v docker)
+cat >"$tmp/shim/docker" <<EOF
+#!/usr/bin/env bash
+status=0
+$(printf '%q' "$real_docker") "\$@" || status=\$?
+if [[ \$1 == ps || "\$1 \${2:-}" == "container ls" ]] && mkdir $(printf '%q' "$tmp/shim/fired") 2>/dev/null; then
+	$(printf '%q' "$real_docker") rm -f $(printf '%q' "$id-vanish") >/dev/null 2>&1
+fi
+exit \$status
+EOF
+chmod +x "$tmp/shim/docker"
+
+# Runs heracles-backup run with CONFIG into LOG, then restores the snapshot of
+# that run, if it succeeded, into OUT; extra arguments are environment settings.
+run_and_restore() {
+	local config=$1 log=$2 out=$3
+	shift 3
+	if env HERACLES_BACKUP_CONFIG="$config" "$@" ./heracles-backup run >"$log" 2>&1; then
+		HERACLES_BACKUP_CONFIG=$config ./heracles-backup restore "$out" >/dev/null 2>&1
+	else
+		echo "# run with ${config##*/} failed:" && sed 's/^/#   /' "$log"
+		return 1
+	fi
+}
+edge_ok=true noroot_ok=true vanish_ok=true
+run_and_restore "$tmp/edge.conf" "$tmp/edge.log" "$tmp/out3" || edge_ok=false
+run_and_restore "$tmp/noroot.conf" "$tmp/noroot.log" "$tmp/out4" || noroot_ok=false
+run_and_restore "$tmp/vanish.conf" "$tmp/vanish.log" "$tmp/out5" PATH="$tmp/shim:$PATH" || vanish_ok=false
+
+# A line of LOG naming every argument.
+logged_in() {
+	local lines
+	lines=$(cat "$1")
+	shift
+	for word; do
+		lines=$(grep -F -- "$word" <<<"$lines") || return 1
+	done
+}
+warned_about_root() { grep -qi warn <<<"$(grep -F no-such-root "$tmp/noroot.log")"; }
+vanished() { [[ -d $tmp/shim/fired ]] && ! docker inspect "$id-vanish" >/dev/null 2>&1; }
+
+check "edge-case discovery run succeeds" "$edge_ok"
+data=$tmp/out3$tmp/run/heracles-backup/data
+deployment=$(tar -tf "$data/deployment.tar" 2>/dev/null | LC_ALL=C sort || true)
+check "data volume of a running excluded postgres is not archived" test ! -e "$data/volumes/$id-skippgdata.tar"
+check "log says why the excluded postgres data volume is skipped" \
+	logged_in "$tmp/edge.log" "skipped volume: $id-skippgdata" "$id-pg-skipdb"
+check "orphan anonymous volume is not archived" test ! -e "$data/volumes/$orphan.tar"
+check "log names the skipped orphan anonymous volume" \
+	logged_in "$tmp/edge.log" "skipped volume: $orphan (anonymous, unused)"
+check "anonymous volume of a running container is archived" volume_holds "$anon_running"
+check "anonymous volume of a stopped container is archived" volume_holds "$anon_stopped"
+check "listed project without compose file is archived" in_deployment notcompose/.env
+check "log says the project is kept because listed" logged_in "$tmp/edge.log" notcompose "kept because listed in"
+check "listed postgres with an unrecognised image is dumped" dump_holds "$id-hiddendb" hello-from-hiddendb
+check "log says the postgres is kept because listed" logged_in "$tmp/edge.log" "$id-hiddendb" "kept because listed in"
+check "parent compose project is archived" in_deployment parent/.env
+check "excluded nested project is left out of its parent's archive" no_deployment_under parent/skipchild
+
+check "run without the deploy root succeeds" "$noroot_ok"
+data=$tmp/out4$tmp/run/heracles-backup/data
+check "log warns about the missing deploy root" warned_about_root
+check "databases are dumped without the deploy root" dump_holds "$id-newdb" hello-from-newdb
+check "volumes are archived without the deploy root" volume_holds "$id-newvol"
+check "no deployment archive without the deploy root" test ! -e "$data/deployment.tar"
+
+check "a container vanished during discovery" vanished
+check "run succeeds when a container vanishes during discovery" "$vanish_ok"
+data=$tmp/out5$tmp/run/heracles-backup/data
+check "databases are dumped when a container vanishes" dump_holds "$id-newdb" hello-from-newdb
+((failures == 0)) || fail "$failures edge-case check(s) failed"
 
 echo "all tests passed"
